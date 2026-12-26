@@ -66,6 +66,10 @@ uv run pytest -n 4
 - Prices and stock may change: check the product page before buying.
 - Meant for individual lookups on a person's request. Please do not use it to bulk-download catalogues.
 
+## License
+
+[MIT](LICENSE)
+
 ---
 
 ## ქართული
@@ -138,3 +142,7 @@ uv run pytest -n 4
 - ფასი და მარაგი შეიძლება შეიცვალოს: ყიდვამდე გადაამოწმეთ პროდუქტის გვერდზე.
 - სერვერი განკუთვნილია ცალკეული ძებნისთვის მომხმარებლის მოთხოვნით. გთხოვთ, ნუ გამოიყენებთ
   კატალოგების მასობრივად ჩამოსატვირთად.
+
+### ლიცენზია
+
+[MIT](LICENSE)
