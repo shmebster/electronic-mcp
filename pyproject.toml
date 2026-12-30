@@ -1,7 +1,7 @@
 [project]
 name = "electronic-mcp"
 version = "0.1.0"
-description = "MCP server: search electronic parts in dac.ge and edisonstore.ge"
+description = "MCP server: search electronic parts in dac.ge, edisonstore.ge and pcshop.ge"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

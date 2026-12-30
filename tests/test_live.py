@@ -22,7 +22,7 @@ def call(tool, **args):
 @pytest.mark.parametrize("query", ["LM358", "IRF4905", "relay", "esp32 c3"])
 def test_search(query):
     r = call("search_parts", query=query, in_stock_only=False)
-    for store in ("dac", "edison"):
+    for store in ("dac", "edison", "pcshop"):
         assert "error" not in r[store], r[store]
         for i in r[store]["items"]:
             assert i["url"].startswith("https://") and i["name"]
@@ -52,13 +52,13 @@ def test_edison_part():
     assert "LM358" in r["name"] and r["price_gel"] > 0 and r["description"]
 
 
-@pytest.mark.parametrize("store", ["dac", "edison"])
+@pytest.mark.parametrize("store", ["dac", "edison", "pcshop"])
 def test_missing_part(store):
     with pytest.raises(AssertionError, match="no product"):
         call("get_part", store=store, part_id=99999999)
 
 
-@pytest.mark.parametrize("store", ["dac", "edison"])
+@pytest.mark.parametrize("store", ["dac", "edison", "pcshop"])
 def test_categories(store):
     r = call("list_categories", store=store)
     assert len(r) > 5 and any(c.get("subcategories") for c in r)
@@ -72,6 +72,25 @@ def test_browse_dac():
 def test_browse_edison():
     r = call("browse_category", store="edison", category=615)
     assert r["total"]
+
+
+@pytest.mark.parametrize("query", ["hdmi cable", "cable hdmi", "მყარი დისკი"])
+def test_search_pcshop(query):
+    r = call("search_parts", query=query, stores=["pcshop"])["pcshop"]
+    assert r["total"] and all(i["price_gel"] > 0 for i in r["items"])
+
+
+@pytest.mark.parametrize("lang", ["en", "ka"])
+def test_pcshop_browse_and_part(lang):
+    def flat(cats):
+        return [x for c in cats for x in (c, *flat(c.get("subcategories", [])))]
+
+    cats = flat(call("list_categories", store="pcshop", lang=lang))
+    cat = max((c for c in cats if "subcategories" not in c), key=lambda c: c["count"])
+    r = call("browse_category", store="pcshop", category=cat["id"], lang=lang)
+    assert r["total"] and r["items"][0]["params"]
+    p = call("get_part", store="pcshop", part_id=r["items"][0]["id"], lang=lang)
+    assert p["name"] == r["items"][0]["name"] and p["price_gel"] > 0 and p["sku"]
 
 
 def test_one_store_down(monkeypatch):

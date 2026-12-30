@@ -1,4 +1,4 @@
-"""MCP server for searching electronic parts in dac.ge and edisonstore.ge (read-only)."""
+"""MCP server for searching electronic parts in dac.ge, edisonstore.ge and pcshop.ge (read-only)."""
 
 import asyncio
 import html
@@ -13,20 +13,23 @@ from pydantic import Field
 
 DAC = "https://dac.ge"
 EDISON = "https://edisonstore.ge"
-EDISON_API = f"{EDISON}/wp-json/wc/store/v1"
 EDISON_SMART_SEARCH = (
     f"{EDISON}/wp-content/plugins/ajax-search-for-woocommerce-premium"
     "/includes/Engines/TNTSearchMySQL/Endpoints/search.php"
 )
+PCSHOP = "https://pcshop.ge"
 
-Store = Literal["dac", "edison"]
+WooStore = Literal["edison", "pcshop"]
+Store = Literal["dac", "edison", "pcshop"]
 Lang = Literal["en", "ru", "ka"]
 Limit = Annotated[int, Field(ge=1, le=50)]
 
 mcp = MCPServer(
     "electronic-parts-ge",
     instructions=(
-        "Search electronic parts in two Georgian shops: dac.ge and edisonstore.ge. "
+        "Search electronic parts in three Georgian shops: dac.ge, edisonstore.ge "
+        "and pcshop.ge (computers, PC hardware, peripherals, cables, batteries; no bare "
+        "electronic components; it writes 'M.2 PCIe', not 'NVMe'). "
         "Prices are in GEL. Start with search_parts, using part numbers or short English "
         "terms (e.g. 'LM358', 'relay 12V'). For passives and other parametric picks "
         "(resistors, capacitors, MOSFETs) on dac.ge, list_categories + browse_category "
@@ -178,10 +181,36 @@ async def dac_browse(
     ]
 
 
-# --- edisonstore.ge ---------------------------------------------------------
+# --- WooCommerce shops: edisonstore.ge, pcshop.ge ----------------------------
 
 
-def edison_item(p: dict[str, Any]) -> dict[str, Any]:
+def woo_api(store: WooStore, lang: Lang) -> str:
+    if store == "edison":
+        base = EDISON
+    else:  # pcshop.ge has English and Georgian versions
+        base = f"{PCSHOP}/ka-ge" if lang == "ka" else PCSHOP
+    return f"{base}/wp-json/wc/store/v1"
+
+
+def woo_params(p: dict[str, Any]) -> dict[str, str]:
+    return {
+        text(a["name"]): ", ".join(text(t["name"]) for t in a["terms"]) for a in p["attributes"]
+    }
+
+
+async def woo_pages(
+    http: httpx.AsyncClient, url: str, max_pages: int, **params: Any
+) -> list[dict[str, Any]]:
+    params = {"per_page": 100, **params}
+    r = await request(http, "GET", url, params=params)
+    pages = min(int(r.headers.get("x-wp-totalpages", 1)), max_pages)
+    rest = await asyncio.gather(
+        *(request_json(http, "GET", url, params={**params, "page": n}) for n in range(2, pages + 1))
+    )
+    return [x for page in [r.json(), *rest] for x in page]
+
+
+def woo_item(p: dict[str, Any], store: WooStore) -> dict[str, Any]:
     prices = p["prices"]
     scale = 10 ** prices["currency_minor_unit"]
     price, regular = int(prices["price"] or 0) / scale, int(prices["regular_price"] or 0) / scale
@@ -192,7 +221,7 @@ def edison_item(p: dict[str, Any]) -> dict[str, Any]:
     tracked = in_stock and not p.get("sold_individually") and maximum and maximum < 9999
     return compact(
         {
-            "store": "edison",
+            "store": store,
             "id": p["id"],
             "name": text(p["name"]),
             "price_gel": price or None,
@@ -212,7 +241,7 @@ async def edison_smart_ids(http: httpx.AsyncClient, query: str) -> list[int]:
 
 async def edison_products(http: httpx.AsyncClient, **params: Any) -> list[dict[str, Any]]:
     return await request_json(
-        http, "GET", f"{EDISON_API}/products", params={"per_page": 100, **params}
+        http, "GET", f"{woo_api('edison', 'ka')}/products", params={"per_page": 100, **params}
     )
 
 
@@ -234,30 +263,50 @@ async def edison_search(http: httpx.AsyncClient, query: str) -> list[dict[str, A
         extra = await edison_products(http, include=",".join(map(str, missing)))
         found |= {p["id"]: p for p in extra}
     order = list(dict.fromkeys([*ids, *(p["id"] for p in plain)]))
-    items = [edison_item(found[i]) for i in order if i in found]
+    items = [woo_item(found[i], "edison") for i in order if i in found]
     words = tokens(query)
     items.sort(key=lambda i: -sum(w in i["name"].casefold() for w in words))
     return items
 
 
-async def edison_part(http: httpx.AsyncClient, part_id: int) -> dict[str, Any]:
+async def pcshop_search(http: httpx.AsyncClient, query: str, lang: Lang) -> list[dict[str, Any]]:
+    # Each language version only finds text in its own language.
+    if re.search(r"[ა-ჰ]", query):
+        lang = "ka"
+    url, words = f"{woo_api('pcshop', lang)}/products", tokens(query)
+    found = await woo_pages(http, url, 10, search=query)
+    if not found and len(words) > 1:
+        # The shop matches the query as one exact phrase, so "cable hdmi" finds nothing:
+        # look up one word and check the others here.
+        def matches(p: dict[str, Any]) -> bool:
+            cats = [c["name"] for c in p["categories"]]
+            hay = text(" ".join([p["name"], p["short_description"], *cats, *woo_params(p).values()]))
+            return all(w in hay.casefold() for w in words)
+
+        found = await woo_pages(http, url, 10, search=max(words, key=len))
+        found = [p for p in found if matches(p)]
+    items = [woo_item(p, "pcshop") for p in found]
+    items.sort(key=lambda i: -sum(w in i["name"].casefold() for w in words))
+    return items
+
+
+async def woo_part(
+    http: httpx.AsyncClient, store: WooStore, part_id: int, lang: Lang
+) -> dict[str, Any]:
     try:
-        p = await request_json(http, "GET", f"{EDISON_API}/products/{part_id}")
+        p = await request_json(http, "GET", f"{woo_api(store, lang)}/products/{part_id}")
     except StoreError as e:
         if isinstance(e.__cause__, httpx.HTTPStatusError) and e.__cause__.response.status_code == 404:
-            raise StoreError(f"edisonstore.ge has no product with id {part_id}") from e
+            raise StoreError(f"{store} has no product with id {part_id}") from e
         raise
     raw = f"{p['short_description']}\n{p['description']}"
     links = re.findall(r'href="(https?://[^"]+)"', raw)
     return compact(
         {
-            **edison_item(p),
+            **woo_item(p, store),
             "sku": p["sku"],
             "categories": [text(c["name"]) for c in p["categories"]],
-            "params": {
-                text(a["name"]): ", ".join(text(t["name"]) for t in a["terms"])
-                for a in p["attributes"]
-            },
+            "params": woo_params(p),
             "description": text(raw),
             "links": [html.unescape(u) for u in links],
             "images": [i["src"] for i in p["images"]],
@@ -265,17 +314,10 @@ async def edison_part(http: httpx.AsyncClient, part_id: int) -> dict[str, Any]:
     )
 
 
-async def edison_categories(http: httpx.AsyncClient) -> list[dict[str, Any]]:
-    url = f"{EDISON_API}/products/categories"
-    r = await request(http, "GET", url, params={"per_page": 100})
-    pages = int(r.headers.get("x-wp-totalpages", 1))
-    rest = await asyncio.gather(
-        *(
-            request_json(http, "GET", url, params={"per_page": 100, "page": n})
-            for n in range(2, pages + 1)
-        )
-    )
-    cats = [c for page in [r.json(), *rest] for c in page]
+async def woo_categories(
+    http: httpx.AsyncClient, store: WooStore, lang: Lang
+) -> list[dict[str, Any]]:
+    cats = await woo_pages(http, f"{woo_api(store, lang)}/products/categories", 10)
     children: dict[int, list[dict[str, Any]]] = {}
     for c in cats:
         children.setdefault(c["parent"], []).append(c)
@@ -296,14 +338,14 @@ async def edison_categories(http: httpx.AsyncClient) -> list[dict[str, Any]]:
     return tree(0)
 
 
-async def edison_browse(http: httpx.AsyncClient, category: int) -> list[dict[str, Any]]:
-    url, params = f"{EDISON_API}/products", {"per_page": 100, "category": category}
-    r = await request(http, "GET", url, params=params)
-    pages = min(int(r.headers.get("x-wp-totalpages", 1)), 10)
-    rest = await asyncio.gather(
-        *(request_json(http, "GET", url, params={**params, "page": n}) for n in range(2, pages + 1))
-    )
-    return [edison_item(p) for page in [r.json(), *rest] for p in page]
+async def woo_browse(
+    http: httpx.AsyncClient, store: WooStore, category: int, lang: Lang
+) -> list[dict[str, Any]]:
+    found = await woo_pages(http, f"{woo_api(store, lang)}/products", 10, category=category)
+    return [
+        compact({**woo_item(p, store), "params": woo_params(p) if store == "pcshop" else None})
+        for p in found
+    ]
 
 
 # --- tools ------------------------------------------------------------------
@@ -324,13 +366,15 @@ def select(
 @mcp.tool()
 async def search_parts(
     query: Annotated[str, Field(min_length=2, description="Part number or short term")],
-    stores: list[Store] = ["dac", "edison"],
+    stores: list[Store] = ["dac", "edison", "pcshop"],
     in_stock_only: bool = True,
     max_price: Annotated[float | None, Field(description="GEL")] = None,
     limit: Annotated[Limit, Field(description="Max items per store")] = 10,
-    lang: Annotated[Lang, Field(description="dac.ge names; Edison is Georgian only")] = "en",
+    lang: Annotated[
+        Lang, Field(description="Names: dac.ge en/ru/ka, pcshop.ge en/ka, Edison Georgian only")
+    ] = "en",
 ) -> dict[str, Any]:
-    """Search both shops at once. Returns name, price in GEL, stock and link per store.
+    """Search all shops at once. Returns name, price in GEL, stock and link per store.
 
     Part numbers work best. If nothing is found, retry with fewer words or the Georgian
     term. `total` counts all matches; raise `limit` to see more. One shop failing is
@@ -339,9 +383,12 @@ async def search_parts(
 
     async def one(http: httpx.AsyncClient, store: Store) -> dict[str, Any]:
         try:
-            found = await (
-                dac_search(http, query, lang) if store == "dac" else edison_search(http, query)
-            )
+            if store == "dac":
+                found = await dac_search(http, query, lang)
+            elif store == "edison":
+                found = await edison_search(http, query)
+            else:
+                found = await pcshop_search(http, query, lang)
             return select(found, in_stock_only, max_price, limit)
         except StoreError as e:
             return {"error": str(e)}
@@ -358,14 +405,18 @@ async def get_part(store: Store, part_id: int, lang: Lang = "en") -> dict[str, A
     For dac.ge `in_stock_at` lists the branches that have it.
     """
     async with client() as http:
-        return await (dac_part(http, part_id, lang) if store == "dac" else edison_part(http, part_id))
+        if store == "dac":
+            return await dac_part(http, part_id, lang)
+        return await woo_part(http, store, part_id, lang)
 
 
 @mcp.tool()
 async def list_categories(store: Store, lang: Lang = "en") -> list[dict[str, Any]]:
     """Category tree with ids for browse_category."""
     async with client() as http:
-        return await (dac_categories(http, lang) if store == "dac" else edison_categories(http))
+        if store == "dac":
+            return await dac_categories(http, lang)
+        return await woo_categories(http, store, lang)
 
 
 @mcp.tool()
@@ -384,13 +435,13 @@ async def browse_category(
     limit: Limit = 20,
     lang: Lang = "en",
 ) -> dict[str, Any]:
-    """List parts of a category, cheapest first. dac.ge items include parameters
-    (voltage, current, case...), so `words` can match those too."""
+    """List parts of a category, cheapest first. dac.ge and pcshop.ge items include
+    parameters (voltage, case, memory type...), so `words` can match those too."""
     async with client() as http:
         if store == "dac":
             items = await dac_browse(http, category, subcategory, lang)
         else:
-            items = await edison_browse(http, subcategory or category)
+            items = await woo_browse(http, store, subcategory or category, lang)
     wanted = tokens(words)
 
     def matches(item: dict[str, Any]) -> bool:
